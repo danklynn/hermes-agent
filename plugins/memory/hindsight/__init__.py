@@ -179,6 +179,47 @@ def _load_config() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Injection audit log
+# ---------------------------------------------------------------------------
+
+def _serialize_result(r: Any) -> Dict[str, Any]:
+    """Best-effort dump of a recall result item into a JSON-safe dict."""
+    if hasattr(r, "model_dump"):
+        try:
+            return r.model_dump(mode="json")
+        except Exception:
+            pass
+    if isinstance(r, dict):
+        return r
+    out: Dict[str, Any] = {}
+    for attr in ("id", "text", "score", "source", "type", "tags", "bank_id",
+                 "created_at", "updated_at", "metadata"):
+        if hasattr(r, attr):
+            try:
+                out[attr] = getattr(r, attr)
+            except Exception:
+                pass
+    return out
+
+
+def _log_injection(record: Dict[str, Any], *, session_id: str) -> None:
+    """Append one injection record to the per-session JSONL audit log.
+
+    Failures are swallowed — this must never break the prefetch path.
+    """
+    try:
+        from pathlib import Path
+        root = Path(get_hermes_home()) / "hindsight" / "injections"
+        root.mkdir(parents=True, exist_ok=True)
+        fname = (session_id or "unknown") + ".jsonl"
+        path = root / fname
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except Exception as e:
+        logger.debug("Injection audit log write failed: %s", e)
+
+
+# ---------------------------------------------------------------------------
 # MemoryProvider implementation
 # ---------------------------------------------------------------------------
 
@@ -220,6 +261,8 @@ class HindsightMemoryProvider(MemoryProvider):
         self._recall_types: list[str] | None = None
         self._recall_prompt_preamble = ""
         self._recall_max_input_chars = 800
+        self._recall_strategy = "single"  # "single" or "tiered"
+        self._recall_tier1_max_tokens = 1024
 
         # Bank
         self._bank_mission = ""
@@ -434,6 +477,8 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "recall_max_tokens", "description": "Maximum tokens for recall results", "default": 4096},
             {"key": "recall_max_input_chars", "description": "Maximum input query length for auto-recall", "default": 800},
             {"key": "recall_prompt_preamble", "description": "Custom preamble for recalled memories in context"},
+            {"key": "recall_strategy", "description": "Recall strategy: 'single' (one call, uses recall_types) or 'tiered' (observations first, then world+experience; ignores recall_types)", "default": "single", "choices": ["single", "tiered"]},
+            {"key": "recall_tier1_max_tokens", "description": "Token budget for Tier 1 (observations) when recall_strategy=tiered; Tier 2 receives recall_max_tokens minus this value", "default": 1024},
         ]
 
     def _get_client(self):
@@ -537,6 +582,11 @@ class HindsightMemoryProvider(MemoryProvider):
         self._recall_prompt_preamble = self._config.get("recall_prompt_preamble", "")
         self._recall_max_input_chars = int(self._config.get("recall_max_input_chars", 800))
         self._retain_async = self._config.get("retain_async", True)
+        recall_strategy = self._config.get("recall_strategy", "single")
+        self._recall_strategy = recall_strategy if recall_strategy in ("single", "tiered") else "single"
+        self._recall_tier1_max_tokens = int(self._config.get("recall_tier1_max_tokens", 1024))
+        if self._recall_strategy == "tiered" and self._recall_types:
+            logger.warning("recall_strategy=tiered is set; recall_types=%s will be ignored (tiered mode uses fixed type sets)", self._recall_types)
 
         _client_version = "unknown"
         try:
@@ -681,12 +731,89 @@ class HindsightMemoryProvider(MemoryProvider):
             query = query[:self._recall_max_input_chars]
 
         def _run():
+            from datetime import datetime, timezone
+            record: Dict[str, Any] = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "session_id": session_id or self._session_id or "",
+                "bank_id": self._bank_id,
+                "method": self._prefetch_method,
+                "budget": self._budget,
+                "query": query,
+                "query_len": len(query),
+                "recall_max_tokens": self._recall_max_tokens,
+                "recall_tags": self._recall_tags,
+                "recall_tags_match": self._recall_tags_match if self._recall_tags else None,
+                "recall_types": self._recall_types,
+            }
             try:
                 client = self._get_client()
                 if self._prefetch_method == "reflect":
                     logger.debug("Prefetch: calling reflect (bank=%s, query_len=%d)", self._bank_id, len(query))
                     resp = _run_sync(client.areflect(bank_id=self._bank_id, query=query, budget=self._budget))
                     text = resp.text or ""
+                    record["reflect_text"] = text
+                    record["num_results"] = None
+                    record["results"] = None
+                elif self._recall_strategy == "tiered":
+                    tag_kwargs: dict = {}
+                    if self._recall_tags:
+                        tag_kwargs["tags"] = self._recall_tags
+                        tag_kwargs["tags_match"] = self._recall_tags_match
+
+                    # Tier 1: observations only
+                    tier1_kwargs: dict = {
+                        "bank_id": self._bank_id, "query": query,
+                        "budget": self._budget, "max_tokens": self._recall_tier1_max_tokens,
+                        "types": ["observation"],
+                        **tag_kwargs,
+                    }
+                    logger.debug("Prefetch tiered tier1: calling recall (bank=%s, max_tokens=%d)",
+                                 self._bank_id, self._recall_tier1_max_tokens)
+                    tier1_results = []
+                    try:
+                        resp1 = _run_sync(client.arecall(**tier1_kwargs))
+                        tier1_results = resp1.results or []
+                    except Exception as e1:
+                        logger.warning("Prefetch tiered tier1 failed: %s", e1)
+
+                    # Tier 2: world + experience facts
+                    tier2_budget = max(0, self._recall_max_tokens - self._recall_tier1_max_tokens)
+                    tier2_results = []
+                    if tier2_budget > 0:
+                        tier2_kwargs: dict = {
+                            "bank_id": self._bank_id, "query": query,
+                            "budget": self._budget, "max_tokens": tier2_budget,
+                            "types": ["world", "experience"],
+                            **tag_kwargs,
+                        }
+                        logger.debug("Prefetch tiered tier2: calling recall (bank=%s, max_tokens=%d)",
+                                     self._bank_id, tier2_budget)
+                        try:
+                            resp2 = _run_sync(client.arecall(**tier2_kwargs))
+                            tier2_results = resp2.results or []
+                        except Exception as e2:
+                            logger.warning("Prefetch tiered tier2 failed: %s", e2)
+
+                    logger.debug("Prefetch tiered: tier1=%d observations, tier2=%d facts",
+                                 len(tier1_results), len(tier2_results))
+
+                    parts = []
+                    if tier1_results:
+                        beliefs = "\n".join(f"- {r.text}" for r in tier1_results if r.text)
+                        if beliefs:
+                            parts.append(f"<beliefs>\n{beliefs}\n</beliefs>")
+                    if tier2_results:
+                        facts = "\n".join(f"- {r.text}" for r in tier2_results if r.text)
+                        if facts:
+                            parts.append(f"<facts>\n{facts}\n</facts>")
+                    text = "\n\n".join(parts)
+
+                    all_results = tier1_results + tier2_results
+                    record["recall_strategy"] = "tiered"
+                    record["num_tier1_results"] = len(tier1_results)
+                    record["num_tier2_results"] = len(tier2_results)
+                    record["num_results"] = len(all_results)
+                    record["results"] = [_serialize_result(r) for r in all_results]
                 else:
                     recall_kwargs: dict = {
                         "bank_id": self._bank_id, "query": query,
@@ -703,11 +830,20 @@ class HindsightMemoryProvider(MemoryProvider):
                     num_results = len(resp.results) if resp.results else 0
                     logger.debug("Prefetch: recall returned %d results", num_results)
                     text = "\n".join(f"- {r.text}" for r in resp.results if r.text) if resp.results else ""
+                    record["recall_strategy"] = "single"
+                    record["num_results"] = num_results
+                    record["results"] = [_serialize_result(r) for r in (resp.results or [])]
+                record["injected_text"] = text
+                record["injected_chars"] = len(text)
                 if text:
                     with self._prefetch_lock:
                         self._prefetch_result = text
+                record["status"] = "ok"
             except Exception as e:
                 logger.debug("Hindsight prefetch failed: %s", e, exc_info=True)
+                record["status"] = "error"
+                record["error"] = repr(e)
+            _log_injection(record, session_id=session_id or self._session_id or "")
 
         self._prefetch_thread = threading.Thread(target=_run, daemon=True, name="hindsight-prefetch")
         self._prefetch_thread.start()

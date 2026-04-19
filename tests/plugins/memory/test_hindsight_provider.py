@@ -561,6 +561,7 @@ class TestConfigSchema:
             "retain_context",
             "recall_max_tokens", "recall_max_input_chars",
             "recall_prompt_preamble",
+            "recall_strategy", "recall_tier1_max_tokens",
         }
         assert expected_keys.issubset(keys), f"Missing: {expected_keys - keys}"
 
@@ -596,3 +597,172 @@ class TestAvailability:
         monkeypatch.setenv("HINDSIGHT_MODE", "local")
         p = HindsightMemoryProvider()
         assert p.is_available()
+
+
+# ---------------------------------------------------------------------------
+# Tiered recall strategy tests
+# ---------------------------------------------------------------------------
+
+
+class TestTieredRecallStrategy:
+    def test_default_strategy_is_single(self, provider):
+        assert provider._recall_strategy == "single"
+        assert provider._recall_tier1_max_tokens == 1024
+
+    def test_tiered_strategy_loaded_from_config(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_tier1_max_tokens=512)
+        assert p._recall_strategy == "tiered"
+        assert p._recall_tier1_max_tokens == 512
+
+    def test_invalid_strategy_falls_back_to_single(self, provider_with_config):
+        p = provider_with_config(recall_strategy="invalid")
+        assert p._recall_strategy == "single"
+
+    def test_tiered_makes_two_arecall_calls(self, provider_with_config):
+        p = provider_with_config(
+            recall_strategy="tiered",
+            recall_max_tokens=4096,
+            recall_tier1_max_tokens=1024,
+        )
+        obs_result = SimpleNamespace(text="Dan values privacy")
+        fact_result = SimpleNamespace(text="Dan mentioned working on a new project")
+        call_count = 0
+        async def _mock_arecall(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if "observation" in kwargs.get("types", []):
+                return SimpleNamespace(results=[obs_result])
+            return SimpleNamespace(results=[fact_result])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test query")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert call_count == 2
+
+    def test_tiered_tier1_uses_observation_type(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_max_tokens=4096, recall_tier1_max_tokens=1024)
+        captured = []
+        async def _mock_arecall(**kwargs):
+            captured.append(dict(kwargs))
+            return SimpleNamespace(results=[SimpleNamespace(text="x")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert captured[0]["types"] == ["observation"]
+        assert captured[0]["max_tokens"] == 1024
+
+    def test_tiered_tier2_uses_world_and_experience(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_max_tokens=4096, recall_tier1_max_tokens=1024)
+        captured = []
+        async def _mock_arecall(**kwargs):
+            captured.append(dict(kwargs))
+            return SimpleNamespace(results=[SimpleNamespace(text="x")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert captured[1]["types"] == ["world", "experience"]
+        assert captured[1]["max_tokens"] == 3072
+
+    def test_tiered_result_has_labeled_sections(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_max_tokens=4096, recall_tier1_max_tokens=1024)
+        async def _mock_arecall(**kwargs):
+            if "observation" in kwargs.get("types", []):
+                return SimpleNamespace(results=[SimpleNamespace(text="Dan values privacy")])
+            return SimpleNamespace(results=[SimpleNamespace(text="Dan mentioned a project")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        result = p._prefetch_result
+        assert "<beliefs>" in result
+        assert "Dan values privacy" in result
+        assert "<facts>" in result
+        assert "Dan mentioned a project" in result
+        beliefs_pos = result.index("<beliefs>")
+        facts_pos = result.index("<facts>")
+        assert beliefs_pos < facts_pos
+
+    def test_tiered_omits_beliefs_when_no_observations(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_max_tokens=4096, recall_tier1_max_tokens=1024)
+        async def _mock_arecall(**kwargs):
+            if "observation" in kwargs.get("types", []):
+                return SimpleNamespace(results=[])
+            return SimpleNamespace(results=[SimpleNamespace(text="a fact")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        result = p._prefetch_result
+        assert "<beliefs>" not in result
+        assert "<facts>" in result
+
+    def test_tiered_skips_tier2_when_budget_exhausted(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_max_tokens=500, recall_tier1_max_tokens=600)
+        call_count = 0
+        async def _mock_arecall(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            return SimpleNamespace(results=[SimpleNamespace(text="obs")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert call_count == 1
+
+    def test_tiered_passes_tags_to_both_tiers(self, provider_with_config):
+        p = provider_with_config(
+            recall_strategy="tiered",
+            recall_max_tokens=4096,
+            recall_tier1_max_tokens=1024,
+            recall_tags=["user:dan"],
+            recall_tags_match="all",
+        )
+        captured = []
+        async def _mock_arecall(**kwargs):
+            captured.append(dict(kwargs))
+            return SimpleNamespace(results=[SimpleNamespace(text="x")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert len(captured) == 2
+        for call in captured:
+            assert call.get("tags") == ["user:dan"]
+            assert call.get("tags_match") == "all"
+
+    def test_tiered_skipped_for_reflect_method(self, provider_with_config):
+        p = provider_with_config(recall_strategy="tiered", recall_prefetch_method="reflect")
+        recall_calls = []
+        async def _mock_arecall(**kwargs):
+            recall_calls.append(kwargs)
+            return SimpleNamespace(results=[])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert len(recall_calls) == 0
+        p._client.areflect.assert_called_once()
+
+    def test_single_strategy_unaffected_by_tiered_config(self, provider_with_config):
+        p = provider_with_config(recall_strategy="single", recall_types=["observation", "world"])
+        call_count = 0
+        async def _mock_arecall(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            return SimpleNamespace(results=[SimpleNamespace(text="x")])
+        p._client.arecall = _mock_arecall
+
+        p.queue_prefetch("test")
+        p._prefetch_thread.join(timeout=5.0)
+
+        assert call_count == 1
